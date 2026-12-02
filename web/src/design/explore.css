@@ -372,13 +372,12 @@
 /* Option B progressive physics checkboxes and overlay toggles. */
 .xarea__head {
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--space-1) var(--space-2);
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
 }
 .xconfig-tag {
-  margin: 0 0 var(--space-2);
+  margin: 0;
   padding: 1px 8px;
   font-variant-numeric: tabular-nums;
   font-size: var(--fs-small);
@@ -427,6 +426,31 @@
   width: 16px;
   height: 16px;
   accent-color: var(--accent);
+}
+@media (min-width: 1024px) {
+  .xarea--model {
+    gap: var(--space-1);
+  }
+  .xarea--model .xconfig-tag {
+    padding: 0 6px;
+    line-height: 1.25;
+  }
+  .xchecks {
+    gap: 2px;
+  }
+  .xcheck {
+    min-height: 20px;
+    padding: 1px 8px;
+    gap: 6px;
+    font-size: var(--fs-small);
+    line-height: 1.25;
+  }
+  .xcheck input[type='checkbox'] {
+    width: 14px;
+    height: 14px;
+    margin: 0;
+    flex: 0 0 auto;
+  }
 }
 .xselect--species-phys {
   margin-top: var(--space-1);
