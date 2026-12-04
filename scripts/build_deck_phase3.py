@@ -20,18 +20,28 @@ from the 105-slide `STRATO_Presentation_Final.pptx` baseline:
 """
 
 import json
+import re
 import shutil
 from pathlib import Path
 
 import pandas as pd
+from lxml import etree
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.text import PP_ALIGN
+from pptx.opc.constants import RELATIONSHIP_TYPE as RT
+from pptx.opc.package import Part
+from pptx.opc.packuri import PackURI
+from pptx.oxml import parse_xml
+from pptx.parts.chart import ChartPart
 from pptx.util import Inches, Pt
 
 REPO = Path(__file__).resolve().parent.parent
 BASELINE_PPTX = Path(
     r"C:\Users\Alf\Downloads\STRATO_Archive\STRATO_Archive\deliverables\powerpoint\STRATO_Presentation_Final.pptx"
+)
+V1_BASELINE_PPTX = Path(
+    r"C:\Users\Alf\Downloads\STRATO_Archive\STRATO_Archive\deliverables\powerpoint\historical\STRATO_Presentation_v1_Verified_121_Slides_27Nov2026.pptx"
 )
 OUT_PPTX = REPO / "deliverables" / "powerpoint" / "STRATO_Presentation_Phase3_Final.pptx"
 DATA = REPO / "data" / "study39"
@@ -90,6 +100,138 @@ def reorder_slides(prs: Presentation, ordered_orig_indices: list[int]):
         sldIdLst.remove(ch)
     for ch in new_elems:
         sldIdLst.append(ch)
+
+
+_NS_R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+_NS_P = "http://schemas.openxmlformats.org/presentationml/2006/main"
+_NS_A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+
+
+def swap_ab_hex_bytes(xml_bytes: bytes) -> bytes:
+    """Two-pass swap of v1 Method A/B colours so Method A stays red (DC2626) and Method B stays blue (2563EB)."""
+    out = xml_bytes
+    for upper_a, upper_b, tmp in (
+        (b"2563EB", b"DC2626", b"__TMP_AB_UP__"),
+        (b"2563eb", b"dc2626", b"__TMP_AB_LO__"),
+    ):
+        out = out.replace(upper_a, tmp).replace(upper_b, upper_a).replace(tmp, upper_b)
+    return out
+
+
+def next_part_number(pkg, regex_pat: str) -> int:
+    pat = re.compile(regex_pat)
+    max_num = 0
+    for part in pkg.iter_parts():
+        m = pat.match(str(part.partname))
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return max_num + 1
+
+
+def clone_v1_slide_as_hidden(dst_prs: Presentation, src_slide, layout_blank, slide_num: int):
+    """Clone an excluded v1 derivation slide into dst_prs, swap A/B colours, update slide number, and hide it."""
+    dst_slide = dst_prs.slides.add_slide(layout_blank)
+    for ph in list(dst_slide.placeholders):
+        sp = ph._element
+        sp.getparent().remove(sp)
+
+    pkg = dst_prs.part.package
+    rid_map: dict[str, str] = {}
+
+    for old_rid, rel in src_slide.part.rels.items():
+        if rel.reltype in (RT.SLIDE_LAYOUT, RT.NOTES_SLIDE, RT.SLIDE):
+            continue
+        if rel.is_external:
+            rid_map[old_rid] = dst_slide.part.relate_to(rel.target_ref, rel.reltype, is_external=True)
+        elif rel.reltype == RT.CHART:
+            src_chart = rel.target_part
+            chart_xml_bytes = swap_ab_hex_bytes(src_chart.blob)
+            chart_el = parse_xml(chart_xml_bytes)
+            chart_num = next_part_number(pkg, r"^/ppt/charts/chart(\d+)\.xml$")
+            new_chart = ChartPart(
+                PackURI(f"/ppt/charts/chart{chart_num}.xml"),
+                src_chart.content_type,
+                pkg,
+                chart_el,
+            )
+            chart_rid_map: dict[str, str] = {}
+            for old_crid, crel in src_chart.rels.items():
+                if crel.is_external:
+                    chart_rid_map[old_crid] = new_chart.relate_to(crel.target_ref, crel.reltype, is_external=True)
+                else:
+                    src_emb = crel.target_part
+                    emb_num = next_part_number(pkg, r"^/ppt/embeddings/Microsoft_Excel_Sheet(\d+)\.xlsx$")
+                    new_emb = Part(
+                        PackURI(f"/ppt/embeddings/Microsoft_Excel_Sheet{emb_num}.xlsx"),
+                        src_emb.content_type,
+                        pkg,
+                        src_emb.blob,
+                    )
+                    chart_rid_map[old_crid] = new_chart.relate_to(new_emb, crel.reltype)
+            for node in new_chart._element.iter():
+                for attr_name in ("id", "embed", "link"):
+                    key = f"{{{_NS_R}}}{attr_name}"
+                    if key in node.attrib and node.attrib[key] in chart_rid_map:
+                        node.attrib[key] = chart_rid_map[node.attrib[key]]
+            rid_map[old_rid] = dst_slide.part.relate_to(new_chart, RT.CHART)
+        else:
+            src_part = rel.target_part
+            ext = Path(str(src_part.partname)).suffix or ".bin"
+            clone_num = next_part_number(pkg, rf"^/ppt/media/cloned_(\d+){re.escape(ext)}$")
+            new_part = Part(
+                PackURI(f"/ppt/media/cloned_{clone_num}{ext}"),
+                src_part.content_type,
+                pkg,
+                src_part.blob,
+            )
+            rid_map[old_rid] = dst_slide.part.relate_to(new_part, rel.reltype)
+
+    captured_sources: list[str] = []
+    dst_tree = dst_slide.shapes._spTree
+    for child in src_slide.shapes._spTree:
+        tag_local = etree.QName(child.tag).localname
+        if tag_local in ("nvGrpSpPr", "grpSpPr"):
+            continue
+        cnvpr = child.find(f".//{{{_NS_P}}}cNvPr")
+        shape_name = cnvpr.get("name", "") if cnvpr is not None else ""
+        if shape_name == "Footer":
+            continue
+        if shape_name == "source-line":
+            txt = "".join(t.text or "" for t in child.iter(f"{{{_NS_A}}}t")).strip()
+            if txt:
+                captured_sources.append(txt)
+            continue
+
+        cloned_el = parse_xml(swap_ab_hex_bytes(etree.tostring(child)))
+        for node in cloned_el.iter():
+            for attr_name in ("id", "embed", "link"):
+                key = f"{{{_NS_R}}}{attr_name}"
+                if key in node.attrib and node.attrib[key] in rid_map:
+                    node.attrib[key] = rid_map[node.attrib[key]]
+        dst_tree.append(cloned_el)
+
+    for sh in dst_slide.shapes:
+        if sh.name == "Slide Number" and sh.has_text_frame:
+            sh.text_frame.text = str(slide_num)
+            for p in sh.text_frame.paragraphs:
+                p.alignment = PP_ALIGN.RIGHT
+                for r in p.runs:
+                    r.font.size = Pt(12)
+                    r.font.color.rgb = SLATE
+
+    orig_notes = ""
+    if src_slide.has_notes_slide:
+        orig_notes = src_slide.notes_slide.notes_text_frame.text.strip()
+    note_parts = ["[Hidden Q&A Appendix — Excluded detailed mathematical derivation slide from v1 verified baseline.]"]
+    if orig_notes:
+        note_parts.append(orig_notes)
+    for src_txt in captured_sources:
+        if src_txt not in orig_notes:
+            note_parts.append(f"Source reference: {src_txt}")
+    set_notes(dst_slide, "\n\n".join(note_parts))
+
+    dst_slide._element.set("show", "0")
+    return dst_slide
 
 
 def main():
@@ -403,14 +545,74 @@ def main():
         run.font.size = Pt(13.0)
         run.font.color.rgb = DARK
 
-    # Assemble clean final slide order using 0-based indices of original 105-slide deck
-    # Keep: 0..19 (orig 1..20), A01..A06, 31..34 (orig 32..35 Stage B theory), A07..A12,
-    #       36..38 (orig 37..39 Stage C theory), A13..A18, 41..43 (orig 42..44 Stage D theory), A19..A24,
-    #       46..51 (orig 47..52 Method B theory), idx_c01, 58 (orig 59 refinement), idx_c02, B01..B06,
-    #       63..94 (orig 64..95 scenarios + AGR1 conditions/measurements), idx_d06, idx_optb,
-    #       idx_d12, idx_d3, idx_d4, idx_d5, 102 (orig 103 What Explains?),
-    #       [FINAL 4]: idx_dev_sum, idx_conc, 103 (orig 104 Limitations), 104 (orig 105 Future Research)
-    kept_order = (
+    # Build hidden Q&A appendix BEFORE reordering/deleting so all slide partnames stay unique
+    idx_app_slide = len(prs.slides)
+    app_idx_slide = add_clean_slide(
+        "Appendix: Excluded Mathematical Derivation Steps (Steps 1–10)",
+        "HIDDEN Q&A APPENDIX  ·  COMPLETE METHOD A & METHOD B MATHEMATICAL DERIVATIONS",
+        "Hidden backup appendix containing all excluded Step 1-10 mathematical derivation slides from STRATO_Presentation_v1_Verified_121_Slides_27Nov2026.pptx for Q&A defense.",
+    )
+    app_idx_slide._element.set("show", "0")
+
+    col_left = app_idx_slide.shapes.add_textbox(Inches(0.55), Inches(1.45), Inches(6.05), Inches(5.65))
+    col_left.text_frame.word_wrap = True
+    left_lines = [
+        ("Method A (FDM-BTCS) — Excluded Steps 1, 2, 3, 5, 6, 7, 9, 10", True),
+        ("• Step 1 (Slides 99–100): Spherical mass conservation; Fick's law & spherical equation", False),
+        ("• Step 2 (Slides 101–102): Five-layer radial geometry; piecewise-uniform grid", False),
+        ("• Step 3 (Slides 103–105): Central differences from Taylor's theorem; stencils & spatial operator; conservative form used in code", False),
+        ("• Step 5 (Slides 106–107): Centre node; centre row", False),
+        ("• Step 6 (Slides 108–110): Material-interface conditions; flux balance over two half-intervals; interface-row coefficients", False),
+        ("• Step 7 (Slide 111): Outer boundary condition", False),
+        ("• Step 9 (Slides 112–114): Thomas algorithm; time loop; observed convergence orders", False),
+        ("• Step 10 (Slides 115–119): Initial vector & inventory; release rate & balance; radial profiles; floating-point conservation; Method A vs B release fraction", False),
+    ]
+    for k, (txt, is_hdr) in enumerate(left_lines):
+        p = col_left.text_frame.paragraphs[0] if k == 0 else col_left.text_frame.add_paragraph()
+        p.space_after = Pt(6 if not is_hdr else 8)
+        r = p.add_run()
+        r.text = txt
+        r.font.name = "Calibri"
+        r.font.size = Pt(11.5 if is_hdr else 10.2)
+        r.font.bold = is_hdr
+        r.font.color.rgb = RED_A if is_hdr else DARK
+
+    col_right = app_idx_slide.shapes.add_textbox(Inches(6.85), Inches(1.45), Inches(5.90), Inches(5.65))
+    col_right.text_frame.word_wrap = True
+    right_lines = [
+        ("Method B (Sturm–Liouville) — Excluded Steps 4–6, 8–10 & Analytical Scope", True),
+        ("• Step 4 (Slide 120): Material-interface continuity & flux matching", False),
+        ("• Step 5 (Slide 121): Inner & outer boundary conditions", False),
+        ("• Step 6 (Slides 122–123): Shooting the regular solution; locating every eigenvalue", False),
+        ("• Step 8 (Slide 124): Projecting the initial condition onto eigenmodes", False),
+        ("• Step 9 (Slide 125): Exact analytical concentration series solution", False),
+        ("• Step 10 (Slides 126–127): Cumulative release series; weights & release fraction in code", False),
+        ("• Scope (Slides 128–129): Can generation, decay and D(T) be included analytically?; Why decay and kernel source are analytic and T(t) is not", False),
+    ]
+    for k, (txt, is_hdr) in enumerate(right_lines):
+        p = col_right.text_frame.paragraphs[0] if k == 0 else col_right.text_frame.add_paragraph()
+        p.space_after = Pt(6 if not is_hdr else 8)
+        r = p.add_run()
+        r.text = txt
+        r.font.name = "Calibri"
+        r.font.size = Pt(11.5 if is_hdr else 10.2)
+        r.font.bold = is_hdr
+        r.font.color.rgb = NAVY if is_hdr else DARK
+
+    v1_prs = Presentation(V1_BASELINE_PPTX)
+    excluded_v1_1based = (
+        list(range(12, 19))   # Method A Steps 1-3 (7 slides)
+        + list(range(21, 27)) # Method A Steps 5-7 (6 slides)
+        + list(range(30, 38)) # Method A Steps 9-10 (8 slides)
+        + [74, 75, 76, 77, 79, 80, 81, 82, 83, 84]  # Method B Steps 4-6, 8-10 + analytical scope (10 slides)
+    )
+    idx_hidden_slides: list[int] = []
+    for offset, v1_idx1 in enumerate(excluded_v1_1based, start=99):
+        idx_hidden_slides.append(len(prs.slides))
+        clone_v1_slide_as_hidden(prs, v1_prs.slides[v1_idx1 - 1], layout_blank, offset)
+
+    # Assemble clean final slide order: visible Slides 1..97, then hidden Q&A appendix Slides 98..129
+    visible_indices = (
         list(range(0, 20))
         + idx_a_slides
         + list(range(31, 35))
@@ -426,15 +628,16 @@ def main():
         + [idx_d06_slide, idx_optb_slide, idx_d12_slide, idx_d3_slide, idx_d4_slide, idx_d5_slide, 102]
         + [idx_dev_sum, idx_conc, 103, 104]
     )
+    visible_count = len(visible_indices)
+    kept_order = visible_indices + [idx_app_slide] + idx_hidden_slides
     keep_set = set(kept_order)
     all_total = len(prs.slides)
-    # First reorder putting kept_order first, then drop unwanted tail slides safely
     drop_indices = [i for i in range(all_total) if i not in keep_set]
     reorder_slides(prs, kept_order + drop_indices)
     for _ in drop_indices:
         delete_slide(prs, len(prs.slides) - 1)
 
-    # Renumber slide number badges 2..N sequentially
+    # Renumber slide number badges 2..129 sequentially
     for num, sl in enumerate(prs.slides, start=1):
         if num == 1:
             continue
@@ -452,6 +655,7 @@ def main():
     # QA verification
     prs_v = Presentation(OUT_PPTX)
     n = len(prs_v.slides)
+    hidden_nums = [i + 1 for i, sl in enumerate(prs_v.slides) if sl._element.get("show") == "0"]
     all_text = "\n".join(
         sh.text
         for sl in prs_v.slides
@@ -462,13 +666,14 @@ def main():
     reg_hits = sum(1 for sl in prs_v.slides for sh in sl.shapes if sh.has_text_frame and "REGISTERED" in sh.text)
     empty_notes = sum(1 for sl in prs_v.slides if not sl.has_notes_slide or not sl.notes_slide.notes_text_frame.text.strip())
     tail = []
-    for k in range(n - 5, n):
+    for k in range(visible_count - 5, visible_count):
         sl = prs_v.slides[k]
         t = next((sh.text.strip().replace("\n", " ") for sh in sl.shapes if sh.has_text_frame and sh.text.strip() and sh.top.inches > 0.35), "")
         tail.append((k + 1, t))
-    print(f"Saved {OUT_PPTX} ({n} slides, {OUT_PPTX.stat().st_size:,} B)")
+    print(f"Saved {OUT_PPTX} ({n} total slides: {visible_count} visible + {len(hidden_nums)} hidden appendix, {OUT_PPTX.stat().st_size:,} B)")
+    print(f"Hidden slide range: {hidden_nums[0]}..{hidden_nums[-1]} (count={len(hidden_nums)})")
     print(f"Missing 39-graph IDs: {missing_ids} | REGISTERED tags: {reg_hits} | Empty notes: {empty_notes}")
-    print("Last 5 slides:")
+    print("Last 5 visible slides:")
     for num, t in tail:
         print(f"  Slide {num}: {t}")
 
